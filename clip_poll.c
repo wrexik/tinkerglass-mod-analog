@@ -76,7 +76,7 @@ int media_recorder_get_param(void *handle, void *param)
     clip_get_t real = __atomic_load_n(&found, __ATOMIC_ACQUIRE);
     struct timespec t;
     if (!real) {                        /* two threads at once find the same */
-        real = (clip_get_t)tg_sym_next("media_recorder_get_param", (const void *)media_recorder_get_param);
+        real = (clip_get_t)tg_sym_next("media_recorder_get_param", NULL);
         if (!real) return -1;
         __atomic_store_n(&found, real, __ATOMIC_RELEASE);
     }

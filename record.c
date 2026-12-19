@@ -309,7 +309,7 @@ __attribute__((visibility("default")))
 void _ZN11GlassCoolie27handleRecordCaptureKeyEventEbh(void *self, _Bool long_press, unsigned char trigger)
 {
     static void (*real)(void *, _Bool, unsigned char);
-    if (!real) real = (void (*)(void *, _Bool, unsigned char))tg_sym_next("_ZN11GlassCoolie27handleRecordCaptureKeyEventEbh", (const void *)_ZN11GlassCoolie27handleRecordCaptureKeyEventEbh);
+    if (!real) real = (void (*)(void *, _Bool, unsigned char))tg_sym_next("_ZN11GlassCoolie27handleRecordCaptureKeyEventEbh", NULL);
     if (!record_press(trigger, long_press) && real) real(self, long_press, trigger);
 }
 

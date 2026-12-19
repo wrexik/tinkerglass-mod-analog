@@ -47,9 +47,11 @@
 
 #define EXPORT __attribute__((visibility("default")))
 /* The children of dji_glasses have these preloaded too, so the real one is looked up at the first call */
+/* NULL: search after this library. &fn is not ours when a mod loaded before hooks it too (core.display hooks
+ * CoreRoot__DoesNeedUpdate); searching after that one finds our own hook, which then calls itself */
 #define REAL(ret, fn, ...) \
     static ret (*real)(__VA_ARGS__); \
-    if (!real) real = (ret (*)(__VA_ARGS__))tg_sym_next(#fn, (const void *)fn)
+    if (!real) real = (ret (*)(__VA_ARGS__))tg_sym_next(#fn, NULL)
 
 /* MxNotificationNotification */
 #define LINE_CAPTION 0x48        /* for the line */

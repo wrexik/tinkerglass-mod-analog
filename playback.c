@@ -72,7 +72,7 @@ __attribute__((visibility("default")))
 int _ZN14SysmodeManager28setSysmodeSceneMigrationInfoEih(void *self, int scene, unsigned char event)
 {
     static int (*real)(void *, int, unsigned char);
-    if (!real) real = (int (*)(void *, int, unsigned char))tg_sym_next("_ZN14SysmodeManager28setSysmodeSceneMigrationInfoEih", (const void *)_ZN14SysmodeManager28setSysmodeSceneMigrationInfoEih);
+    if (!real) real = (int (*)(void *, int, unsigned char))tg_sym_next("_ZN14SysmodeManager28setSysmodeSceneMigrationInfoEih", NULL);
     if (H) {
         const int before = g_held, tell = playback_decide(scene, event, stock_ui_analog(), &g_held);
         if (g_held && !before) hold(1);
