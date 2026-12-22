@@ -10,7 +10,34 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <errno.h>
+
+static int fail_at, partial;
+static ssize_t test_write(int fd, const void *buf, size_t n, off_t at)
+{
+    if (fail_at && --fail_at == 0) {
+        if (partial) {
+            partial = 0;
+            fail_at = 1;
+            return pwrite(fd, buf, n / 2, at);
+        }
+        errno = EIO;
+        return -1;
+    }
+    return pwrite(fd, buf, n, at);
+}
+
+static int test_sync(int fd)
+{
+    if (fail_at && --fail_at == 0) { errno = EIO; return -1; }
+    return fsync(fd);
+}
+
+#define pwrite test_write
+#define fsync test_sync
 #include "../movtime.c"
+#undef fsync
+#undef pwrite
 
 static int fails;
 #define CHECK(cond, msg) do { if (!(cond)) { printf("FAIL %s:%d %s\n", __FILE__, __LINE__, msg); fails++; } } while (0)
@@ -152,6 +179,22 @@ int main(void)
     fd = make(path, &dji, counts, deltas, E);
     CHECK(movtime_retime(fd, 0, NULL) == -1 && movtime_retime(fd, 1e9, NULL) == -1, "a period of nothing, or too long for 32 bits");
     close(fd);
+    /* Fail each of the five timing writes and the final sync. */
+    for (int step = 1; step <= 6; step++) {
+        for (int split = 0; split <= (step < 6); split++) {
+            static uint8_t original[1 << 16], restored[1 << 16];
+            fd = make(path, &dji, counts, deltas, E);
+            ssize_t n = pread(fd, original, sizeof original, 0);
+            CHECK(n > 0, "read the original");
+            partial = split;
+            fail_at = step;
+            CHECK(movtime_retime(fd, period, NULL) == -1, "report the failed edit");
+            CHECK(!fail_at, "injected failure reached");
+            CHECK(n > 0 && pread(fd, restored, sizeof restored, 0) == n &&
+                  !memcmp(original, restored, (size_t)n), "restore the original MOV after a failed edit");
+            close(fd);
+        }
+    }
     unlink(path);
     if (!fails) printf("movtime: all passed\n");
     return fails != 0;

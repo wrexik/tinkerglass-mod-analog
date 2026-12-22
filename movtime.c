@@ -4,13 +4,14 @@
  * DJI's muxer puts each frame on a grid of the recorder's frame rate by its gap to the one before, so the jitter of
  * their arrival stays in the file as gaps of a slot more or less (record.c). Only the times are wrong, so only they
  * are written: the deltas in `stts`, sample counts kept, and the durations in mdhd, tkhd, elst and mvhd. No box changes
- * its size and nothing moves; a write cut short leaves a file that plays.
+ * its size and nothing moves; on an I/O error we try to restore the previous timing bytes.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <errno.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,7 +26,19 @@ typedef struct { uint64_t at, end; } box_t;   /* at: the payload, after the head
 static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 static void put32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
 static int rd(int fd, uint64_t at, void *b, size_t n) { return pread(fd, b, n, (off_t)at) == (ssize_t)n ? 0 : -1; }
-static int wr32(int fd, uint64_t at, uint32_t v) { uint8_t b[4]; put32(b, v); return pwrite(fd, b, 4, (off_t)at) == 4 ? 0 : -1; }
+static int write_all(int fd, uint64_t at, const uint8_t *data, size_t size)
+{
+    while (size) {
+        ssize_t n = pwrite(fd, data, size, (off_t)at);
+        if (n < 0 && errno == EINTR) continue;
+        if (!n) errno = EIO;
+        if (n <= 0) return -1;
+        data += n;
+        at += (size_t)n;
+        size -= (size_t)n;
+    }
+    return 0;
+}
 
 /* The boxes `type` among [at, end): the first in `out`, how many there are returned; -1 for a broken level */
 static int find(int fd, uint64_t at, uint64_t end, const char *type, box_t *out)
@@ -120,11 +133,42 @@ int movtime_retime(int fd, double period, movtime_t *out)
         if (fabs((double)t - (double)k * per) > per / 2 || t > UINT32_MAX) { free(e); return -1; }
     }
     const uint32_t media = (uint32_t)t, movie = (uint32_t)llround((double)t * m.movie_scale / m.scale);
-    const int bad = pwrite(fd, e, 8ull * m.entries, (off_t)(m.stts + 8)) != (ssize_t)(8ull * m.entries) ||
-                    wr32(fd, m.mdhd + 16, media) || wr32(fd, m.tkhd + 20, movie) || wr32(fd, m.elst + 8, movie) ||
-                    wr32(fd, m.mvhd + 16, movie) || fsync(fd);
+    const size_t bytes = 8ull * m.entries;
+    const uint64_t offsets[] = { m.mdhd + 16, m.tkhd + 20, m.elst + 8, m.mvhd + 16 };
+    const size_t count = sizeof offsets / sizeof offsets[0];
+    uint8_t durations[sizeof offsets / sizeof offsets[0]][4], next[4];
+    uint8_t *original = malloc(bytes);
+    if (!original || rd(fd, m.stts + 8, original, bytes)) goto failed;
+    for (size_t i = 0; i < count; i++)
+        if (rd(fd, offsets[i], durations[i], 4)) goto failed;
+
+    size_t touched = 0;
+    if (write_all(fd, m.stts + 8, e, bytes)) goto restore;
+    while (touched < count) {
+        size_t i = touched++;
+        put32(next, i ? movie : media);
+        if (write_all(fd, offsets[i], next, 4)) goto restore;
+    }
+    if (fsync(fd)) goto restore;
+    free(original);
     free(e);
-    if (bad) return -1;
     if (out) *out = (movtime_t){ m.frames, (double)t / m.scale };
     return 0;
+
+restore: {
+        /* Include the failed field: a short write can precede the error.
+         * Try every restore even if the storage fault persists. */
+        int saved = errno;
+        while (touched) {
+            size_t i = --touched;
+            write_all(fd, offsets[i], durations[i], 4);
+        }
+        write_all(fd, m.stts + 8, original, bytes);
+        fsync(fd);
+        errno = saved;
+    }
+failed:
+    free(original);
+    free(e);
+    return -1;
 }
