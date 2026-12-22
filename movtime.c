@@ -68,7 +68,7 @@ typedef struct {
 } mov_t;
 
 /* Version 0 everywhere (32-bit durations), one video track, one edit: what DJI writes */
-static int parse(int fd, mov_t *m)
+static int parse(int fd, mov_t *m, uint8_t **table)
 {
     off_t size = lseek(fd, 0, SEEK_END);
     box_t file = { 0, size > 0 ? (uint64_t)size : 0 }, moov, mvhd, trak, tkhd, edts, elst, mdia, mdhd, hdlr, minf, stbl, stts, stsz;
@@ -95,8 +95,9 @@ static int parse(int fd, mov_t *m)
     if (!e || rd(fd, stts.at + 8, e, 8ull * m->entries)) { free(e); return -1; }
     uint64_t frames = 0, ticks = 0;
     for (uint32_t i = 0; i < m->entries; i++) { frames += be32(e + 8 * i); ticks += (uint64_t)be32(e + 8 * i) * be32(e + 8 * i + 4); }
-    free(e);
-    if (frames != samples || frames > UINT32_MAX) return -1;
+    if (frames != samples || frames > UINT32_MAX) { free(e); return -1; }
+    if (table) *table = e;
+    else free(e);
     m->frames = (uint32_t)frames;
     m->seconds = (double)ticks / m->scale;
     return 0;
@@ -105,45 +106,61 @@ static int parse(int fd, mov_t *m)
 int movtime_read(int fd, movtime_t *out)
 {
     mov_t m;
-    if (parse(fd, &m)) return -1;
+    if (parse(fd, &m, NULL)) return -1;
     *out = (movtime_t){ m.frames, m.seconds };
+    return 0;
+}
+
+/* Each entry has one delta for all its samples. Carry the rounding error
+ * across block boundaries, checking the entire timeline before any write. */
+enum { BLOCK_ENTRIES = 512 };
+static int timeline(const mov_t *m, const uint8_t *original, double per, int fd, uint32_t *media, size_t *attempted)
+{
+    uint8_t block[8 * BLOCK_ENTRIES];
+    uint64_t frames = 0, ticks = 0;
+    for (uint32_t start = 0; start < m->entries; start += BLOCK_ENTRIES) {
+        uint32_t count = m->entries - start;
+        if (count > BLOCK_ENTRIES) count = BLOCK_ENTRIES;
+        const uint8_t *src = original + 8 * start;
+        if (fd >= 0) memcpy(block, src, 8 * count);
+        for (uint32_t i = 0; i < count; i++) {
+            const uint32_t samples = be32(src + 8 * i);
+            if (!samples) continue;
+            frames += samples;
+            const double want = ((double)llround((double)frames * per) - (double)ticks) / samples;
+            const uint32_t delta = want < 1 ? 1 : (uint32_t)llround(want);
+            ticks += (uint64_t)samples * delta;
+            if (fabs((double)ticks - (double)frames * per) > per / 2 || ticks > UINT32_MAX) return -1;
+            if (fd >= 0) put32(block + 8 * i + 4, delta);
+        }
+        if (fd >= 0) {
+            *attempted = 8ull * (start + count);
+            if (write_all(fd, m->stts + 8 + 8 * start, block, 8 * count)) return -1;
+        }
+    }
+    *media = (uint32_t)ticks;
     return 0;
 }
 
 int movtime_retime(int fd, double period, movtime_t *out)
 {
     mov_t m;
-    if (parse(fd, &m) || !(period > 0) || period * m.scale < 1) return -1;
-    const double total = period * m.scale * m.frames;
-    if (total + period * m.scale > UINT32_MAX || (total + period * m.scale) * m.movie_scale / m.scale > UINT32_MAX) return -1;
-    uint8_t *e = malloc(8ull * m.entries);
-    if (!e || rd(fd, m.stts + 8, e, 8ull * m.entries)) { free(e); return -1; }
-    /* an entry's samples share one delta: the one that ends them nearest to where they belong. A long entry may not get
-     * there within half a frame: then the file is left as it is */
-    const double per = period * m.scale;
-    uint64_t k = 0, t = 0;
-    for (uint32_t i = 0; i < m.entries; i++) {
-        const uint32_t c = be32(e + 8 * i);
-        k += c;
-        if (!c) continue;
-        const double want = ((double)llround((double)k * per) - (double)t) / c;
-        const uint32_t d = want < 1 ? 1 : (uint32_t)llround(want);
-        put32(e + 8 * i + 4, d);
-        t += (uint64_t)c * d;
-        if (fabs((double)t - (double)k * per) > per / 2 || t > UINT32_MAX) { free(e); return -1; }
-    }
-    const uint32_t media = (uint32_t)t, movie = (uint32_t)llround((double)t * m.movie_scale / m.scale);
-    const size_t bytes = 8ull * m.entries;
+    uint8_t *original;
+    if (!(period > 0) || parse(fd, &m, &original)) return -1;
+    const double per = period * m.scale, bound = per * (m.frames + 1.0);
+    uint32_t media;
+    if (per < 1 || bound > UINT32_MAX || bound * m.movie_scale / m.scale > UINT32_MAX ||
+        timeline(&m, original, per, -1, &media, NULL)) goto failed;
+
+    const uint32_t movie = (uint32_t)llround((double)media * m.movie_scale / m.scale);
     const uint64_t offsets[] = { m.mdhd + 16, m.tkhd + 20, m.elst + 8, m.mvhd + 16 };
     const size_t count = sizeof offsets / sizeof offsets[0];
     uint8_t durations[sizeof offsets / sizeof offsets[0]][4], next[4];
-    uint8_t *original = malloc(bytes);
-    if (!original || rd(fd, m.stts + 8, original, bytes)) goto failed;
     for (size_t i = 0; i < count; i++)
         if (rd(fd, offsets[i], durations[i], 4)) goto failed;
 
-    size_t touched = 0;
-    if (write_all(fd, m.stts + 8, e, bytes)) goto restore;
+    size_t touched = 0, attempted = 0;
+    if (timeline(&m, original, per, fd, &media, &attempted)) goto restore;
     while (touched < count) {
         size_t i = touched++;
         put32(next, i ? movie : media);
@@ -151,8 +168,7 @@ int movtime_retime(int fd, double period, movtime_t *out)
     }
     if (fsync(fd)) goto restore;
     free(original);
-    free(e);
-    if (out) *out = (movtime_t){ m.frames, (double)t / m.scale };
+    if (out) *out = (movtime_t){ m.frames, (double)media / m.scale };
     return 0;
 
 restore: {
@@ -163,12 +179,11 @@ restore: {
             size_t i = --touched;
             write_all(fd, offsets[i], durations[i], 4);
         }
-        write_all(fd, m.stts + 8, original, bytes);
+        write_all(fd, m.stts + 8, original, attempted);
         fsync(fd);
         errno = saved;
     }
 failed:
     free(original);
-    free(e);
     return -1;
 }

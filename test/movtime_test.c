@@ -12,9 +12,12 @@
 
 #include <errno.h>
 
-static int fail_at, partial;
+static int fail_at, partial, transient, writes;
 static ssize_t test_write(int fd, const void *buf, size_t n, off_t at)
 {
+    writes++;
+    if (transient == 2) { transient--; errno = EINTR; return -1; }
+    if (transient == 1) { transient--; return pwrite(fd, buf, n / 2, at); }
     if (fail_at && --fail_at == 0) {
         if (partial) {
             partial = 0;
@@ -96,7 +99,7 @@ static uint32_t at32(int fd, const char *type, int field)
 {
     mov_t m;
     uint8_t b[4];
-    if (parse(fd, &m)) return 0;
+    if (parse(fd, &m, NULL)) return 0;
     uint64_t base = !strcmp(type, "mvhd") ? m.mvhd + 16 : !strcmp(type, "tkhd") ? m.tkhd + 20 : !strcmp(type, "elst") ? m.elst + 8 : m.mdhd + 16;
     if (!strcmp(type, "stts")) base = m.stts + 8 + 8 * (uint64_t)field + 4;
     return rd(fd, base, b, 4) ? 0 : be32(b);
@@ -179,9 +182,25 @@ int main(void)
     fd = make(path, &dji, counts, deltas, E);
     CHECK(movtime_retime(fd, 0, NULL) == -1 && movtime_retime(fd, 1e9, NULL) == -1, "a period of nothing, or too long for 32 bits");
     close(fd);
-    /* Fail each of the five timing writes and the final sync. */
-    for (int step = 1; step <= 6; step++) {
-        for (int split = 0; split <= (step < 6); split++) {
+    fd = make(path, &dji, counts, deltas, E);
+    transient = 2;
+    CHECK(movtime_retime(fd, period, &after) == 0 && !transient && at32(fd, "mdhd", 0) == total,
+          "finish a timing block after EINTR and a short write");
+    close(fd);
+
+    /* A long final run cannot round to the requested grid. The first block must stay untouched. */
+    uint32_t last = counts[E - 1];
+    counts[E - 1] = 10000;
+    fd = make(path, &dji, counts, deltas, E);
+    writes = 0;
+    CHECK(movtime_retime(fd, period, NULL) == -1 && !writes, "validate the final run before writing");
+    close(fd);
+    counts[E - 1] = last;
+
+    /* Both full and partial timing blocks, four duration fields and the final sync. */
+    const int sync_step = (E + BLOCK_ENTRIES - 1) / BLOCK_ENTRIES + 4 + 1;
+    for (int step = 1; step <= sync_step; step++) {
+        for (int split = 0; split <= (step < sync_step); split++) {
             static uint8_t original[1 << 16], restored[1 << 16];
             fd = make(path, &dji, counts, deltas, E);
             ssize_t n = pread(fd, original, sizeof original, 0);
